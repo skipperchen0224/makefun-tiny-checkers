@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-# tiny-checkers-01: English checkers engine. Bitboards, negamax + AB,
-# forced captures to the end, TT, killer/history, 26000 nodes/move.
-# Men step/capture forward only; kings any diagonal; capture mandatory;
-# a jump chain is one move; crowning ends the chain; 40 quiet plies = draw.
+# tiny-checkers-01: English checkers engine + agent/v1 adapter.
+# Bitboards, negamax + AB, forced captures to the end, TT, killer/history,
+# 15000 nodes/move. Men step/capture forward only; kings any diagonal;
+# capture mandatory; a jump chain is one move; crowning ends the chain;
+# 40 quiet plies = draw. Served square i <-> engine square i^3 (180 deg).
+import json
+import os
 import sys
+import time
+import urllib.error
+import urllib.request
 R=[s//4 for s in range(32)]
 C=[(s%4)*2+(1 if s//4%2==0 else 0) for s in range(32)]
 def _at(r,c):
@@ -14,7 +20,7 @@ for _s in range(32):
   ST[_s][_d]=_at(R[_s]+_dr,C[_s]+_dc)
   _m=_at(R[_s]+_dr,C[_s]+_dc); _l=_at(R[_s]+2*_dr,C[_s]+2*_dc)
   JP[_s][_d]=(_m,_l) if _m>=0 and _l>=0 else None
-MATE=100000; INF=10**9; BUDGET=26000
+MATE=100000; INF=10**9; BUDGET=15000
 FWD=((2,3),(0,1))
 def bits(bb):
  while bb:
@@ -81,7 +87,7 @@ def ev(bm,bk,wm,wk,sd,q):
  for s in bits(wk): ps-=PK[s]
  s=mt+ps
  if s:
-  tot=pc(bm|bk|wm|wk); s+= (abs(s)//50)*(24-tot) if s>0 else -(abs(s)//50)*(24-tot)
+  tot=pc(bm|bk|wm|wk); s+=(abs(s)//50)*(24-tot) if s>0 else -(abs(s)//50)*(24-tot)
  sc=max(0.2,(40-q)/40.0); s=int(s*sc)
  return s if sd==0 else -s
 class Ab(Exception): pass
@@ -101,9 +107,9 @@ class S:
   key=(bm,bk,wm,wk,sd,q); e=self.tt.get(key); tm=None
   if e and e[0]>=d:
    tm=e[3]
-   if e[2]==0: return e[1]
-   if e[2]==1 and e[1]>=b: return e[1]
-   if e[2]==2 and e[1]<=a: return e[1]
+   if e[1]==0: return e[2]
+   if e[1]==1 and e[2]>=b: return e[2]
+   if e[1]==2 and e[2]<=a: return e[2]
   ms,isc=moves(bm,bk,wm,wk,sd)
   if not ms: return -MATE+pl
   if d<=0:
@@ -134,7 +140,7 @@ class S:
   try:
    while d<=40:
     self.c=self.used; al=-INF
-    for mv in self.order(ms,sd,0,None):
+    for mv in self.order(ms,sd,0,(best[0],best[1])):
      nb=apply(bm,bk,wm,wk,sd,mv)
      sc=-self.sr(nb[0],nb[1],nb[2],nb[3],nb[4],d-1,-INF,-al,1,0 if mv[2] else q+1)
      self.used=self.c
@@ -161,12 +167,50 @@ def perft(bm,bk,wm,wk,sd,d,q=0):
   nb=apply(bm,bk,wm,wk,sd,mv)
   t+=perft(nb[0],nb[1],nb[2],nb[3],nb[4],d-1,0 if mv[2] else q+1)
  return t
+U=os.environ.get("MAKEFUN_ENV_URL")
+F="abcdefgh"
+def sqname(i):
+ r=i//4; return F[(i%4)*2+r%2]+str(r+1)
+def parse2(s):
+ bm=bk=wm=wk=0
+ for i,ch in enumerate(s.strip()[:32]):
+  j=i^3
+  if ch=="b": bm|=1<<j
+  elif ch=="B": bk|=1<<j
+  elif ch=="w": wm|=1<<j
+  elif ch=="W": wk|=1<<j
+ return bm,bk,wm,wk
+def fmt2(mv): return "".join(sqname(s^3) for s in mv[3])
+def post(p,b):
+ for a in range(30):
+  q=urllib.request.Request(U+p,data=json.dumps(b).encode(),headers={"content-type":"application/json"})
+  try:
+   with urllib.request.urlopen(q,timeout=120) as r: return json.load(r)
+  except urllib.error.HTTPError as e: sys.exit(f"{p}: HTTP {e.code} {e.read().decode(errors='replace')}")
+  except (urllib.error.URLError,OSError) as e:
+   if isinstance(e,TimeoutError) or (isinstance(e,urllib.error.URLError) and isinstance(e.reason,TimeoutError)): sys.exit(f"{p}: timeout after 120s")
+   if a==29: sys.exit(f"{p}: env unreachable after 30 tries")
+   time.sleep(1)
+def envloop():
+ if not U: sys.exit("MAKEFUN_ENV_URL is not set")
+ while True:
+  g=post("/game",{})
+  if g["status"]=="done": break
+  while g["status"]=="your_move":
+   p=g["position"].split()
+   bm,bk,wm,wk=parse2(p[0]); sd=0 if p[1]=="b" else 1; q=int(p[2])
+   mv=S().choose(bm,bk,wm,wk,sd,q)
+   if mv is None: sys.exit(f"game {g['game']}: engine found no move")
+   g=post("/move",{"game":g["game"],"move":fmt2(mv)})
+  print(f"game {g['game']}: {g['outcome']} by {g['reason']}",file=sys.stderr)
+ print(f"done: {g.get('wins')} won, {g.get('draws')} drawn, {g.get('losses')} lost",file=sys.stderr)
 def main(av):
  if len(av)>=2 and av[1]=="perft":
   d=int(av[2]) if len(av)>2 else 1; bm,bk,wm,wk,sd,q=start()
   if len(av)>3:
    bm,bk,wm,wk=parse(av[3]); sd=int(av[4]) if len(av)>4 else 0
   print(perft(bm,bk,wm,wk,sd,d)); return 0
+ if U: envloop(); return 0
  ln=sys.stdin.readline()
  if not ln.strip(): bm,bk,wm,wk,sd,q=start()
  else:
